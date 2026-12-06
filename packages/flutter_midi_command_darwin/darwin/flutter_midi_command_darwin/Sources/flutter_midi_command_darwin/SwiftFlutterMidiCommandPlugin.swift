@@ -131,28 +131,46 @@ public class SwiftFlutterMidiCommandPlugin: NSObject, FlutterPlugin, MidiHostApi
         defer { clientCondition.unlock() }
         if clientThreadStarted { return }
         clientThreadStarted = true
+        // The thread outlives every call into the plugin, so it only reaches
+        // self through a weak reference: holding it strongly here (e.g. by
+        // running a method on self) would keep the plugin alive forever and
+        // deinit could never stop this thread or dispose the client.
         let thread = Thread { [weak self] in
-            self?.runClientThread()
+            var client = MIDIClientRef()
+            MIDIClientCreateWithBlock("plugins.invisiblewrench.com.FlutterMidiCommand" as CFString, &client) { [weak self] (notification) in
+                self?.handleMIDINotification(notification)
+            }
+
+            guard self?.publishClient(client, runLoop: CFRunLoopGetCurrent()) != nil else {
+                // The plugin was released while the client was being created.
+                MIDIClientDispose(client)
+                return
+            }
+
+            // The header documents MIDIClientCreateWithBlock's notifyBlock as
+            // called on a thread chosen by CoreMIDI, but the older
+            // MIDIClientCreate delivers on the creating thread's run loop.
+            // Keeping this run loop alive costs one idle thread and keeps
+            // hot-plug notifications working either way.
+            // The port keeps the run loop from returning at once for lack of
+            // sources. deinit's CFRunLoopStop ends the wait early; the timeout
+            // covers a stop that lands before the loop is running and is lost.
+            RunLoop.current.add(NSMachPort(), forMode: .default)
+            while self != nil {
+                _ = CFRunLoopRunInMode(.defaultMode, 60, false)
+            }
         }
         thread.name = "FlutterMidiCommand.client"
         thread.qualityOfService = .utility
         thread.start()
     }
 
-    /// Creates the client, publishes it, then keeps this thread's run loop
-    /// alive: CoreMIDI delivers the setup notifications (hot-plug) on the run
-    /// loop of the thread that created the client, so a GCD worker would never
-    /// receive them.
-    private func runClientThread() {
-        var client = MIDIClientRef()
-        MIDIClientCreateWithBlock("plugins.invisiblewrench.com.FlutterMidiCommand" as CFString, &client) { [weak self] (notification) in
-            self?.handleMIDINotification(notification)
-        }
-
-        let runLoop = RunLoop.current
+    /// Called on the client thread once the client exists: hands it to the
+    /// callers waiting in ensureClient() and takes the initial device snapshot.
+    private func publishClient(_ client: MIDIClientRef, runLoop: CFRunLoop) {
         clientCondition.lock()
         midiClient = client
-        clientRunLoop = runLoop.getCFRunLoop()
+        clientRunLoop = runLoop
         clientCreated = true
         clientCondition.broadcast()
         clientCondition.unlock()
@@ -162,10 +180,6 @@ public class SwiftFlutterMidiCommandPlugin: NSObject, FlutterPlugin, MidiHostApi
             guard let self = self else { return }
             self.knownDeviceSnapshots = self.currentDeviceSnapshots()
         }
-
-        // A port keeps the run loop from returning; CFRunLoopStop (deinit) ends it.
-        runLoop.add(NSMachPort(), forMode: .default)
-        CFRunLoopRun()
     }
 
     /// Blocks until the CoreMIDI client exists. Cheap once it does.
